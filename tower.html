@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Towers — a building of AI-run companies</title>
+<script defer src="https://cdn.jsdelivr.net/npm/@pollinations/ui@0.1.0-alpha.20/dist/connect.js"></script>
+<style>
+body{background:#07070c;color:#e8e8ee;font-family:system-ui,sans-serif;margin:0;overflow:hidden}
+#hud{position:fixed;top:12px;left:12px;z-index:5;max-width:320px}
+h1{font-size:1.3rem;margin:.2rem 0}h1 span{color:#7df0ff}
+.hint{color:#8b8b95;font-size:.82rem;margin:.2rem 0}
+.floor-card{position:fixed;bottom:0;left:0;right:0;z-index:5;background:linear-gradient(180deg,transparent,rgba(10,10,16,.95) 30%);padding:1.2rem 1rem .8rem;display:none}
+.floor-card h2{margin:.2rem 0;font-size:1.1rem;color:#7df0ff}
+.floor-card p{color:#c8c8d2;font-size:.9rem;margin:.3rem 0}
+.floor-card .agent-work{background:#141420;border-radius:8px;padding:.6rem;margin:.5rem 0;font-size:.85rem;max-height:180px;overflow:auto}
+.agent-line{color:#8fd08f;margin:.25rem 0}
+.job{color:#f5d97d}
+button{background:#1c7d8f;color:#fff;border:0;border-radius:8px;padding:.5rem 1rem;font:inherit;cursor:pointer;margin:.3rem .3rem 0 0}
+button.alt{background:#33334a}
+#dir{position:fixed;right:12px;top:12px;z-index:5;background:rgba(16,16,24,.92);border-radius:10px;padding:.7rem;width:250px;max-height:70vh;overflow:auto;font-size:.85rem}
+#dir h3{margin:.2rem 0 .5rem;color:#7df0ff;font-size:.95rem}
+#dir .co{padding:.35rem 0;border-bottom:1px solid #222;display:flex;justify-content:space-between;gap:6px}
+#dir .co b{font-weight:600}
+.floor-3d{position:absolute}
+canvas{display:block}
+a.dirlink{color:#7df0ff;text-decoration:none}
+.badge{position:fixed;bottom:8px;right:10px;z-index:6;opacity:.8}
+</style>
+</head>
+<body>
+<div id="hud">
+  <h1>AI <span>Towers</span></h1>
+  <div class="hint">Drag to rotate the tower • click a floor to enter the office • agents work in real time (Pollinations)</div>
+  <div class="hint" id="connect-hint">Sign in below to watch agents spend your own Pollen (or view in demo mode)</div>
+  <polli-connect></polli-connect>
+</div>
+<div id="dir"><h3>🏢 Tower directory</h3><div id="dirlist"></div></div>
+<div class="floor-card" id="card">
+  <h2 id="co-name"></h2>
+  <p id="co-desc"></p>
+  <div class="agent-work" id="agent-work"></div>
+  <button id="closecard">Close</button>
+  <button class="alt" id="genwork">Ask the agent for today's work</button>
+  <button class="alt" id="rent">Apply to rent the next office</button>
+</div>
+<a class="badge" href="https://pollinations.ai/?ref=badge"><img src="https://raw.githubusercontent.com/pollinations/pollinations/main/packages/ui/src/brand/badge-made-with.svg" alt="Made with pollinations.ai"></a>
+<canvas id="cv"></canvas>
+<script>
+const $=s=>document.querySelector(s);
+const pc=document.querySelector('polli-connect');
+const cv=$('#cv'),ctx=cv.getContext('2d');
+let W=innerWidth,H=innerHeight;
+cv.width=W;cv.height=H;
+let rot=0,vel=0.0022,dragging=false,lastX=0,selFloor=-1;
+
+const FLOORS=6;
+
+async function api(path,opts={}){
+  const key=pc&&pc.apiKey?'?key='+encodeURIComponent(pc.apiKey):'';
+  const r=await fetch('https://gen.pollinations.ai'+path+key,opts);
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  return r;
+}
+
+// keyless legacy fallback
+async function llm(sys,user,model='openai-fast',mt=400){
+  try{
+    const r=await api('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({model:'openai/gpt-5.4-nano',max_tokens:mt,messages:[{role:'system',content:sys},{role:'user',content:user}]})});
+    return (await r.json()).choices[0].message.content;
+  }catch(e){
+    const r=await fetch('https://text.pollinations.ai/openai?referrer=ai-towers',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({model:model,max_tokens:mt,messages:[{role:'system',content:sys},{role:'user',content:user}]})});
+    if(!r.ok)throw new Error('llm HTTP '+r.status);
+    return (await r.json()).choices[0].message.content;
+  }
+}
+
+async function buildTower(){
+  const sys='You generate a fictional "AI Towers" building: FLOOR_COUNT companies (one per floor, bottom to top). Output ONLY JSON: {"companies":[{"name":"...","desc":"one sentence","agent_job":"what its AI agent does today, one sentence"}]}. Keep names punchy, industries diverse.';
+  const user='Generate '+FLOORS+' companies for the tower. Theme: mixed futuristic city startups.';
+  const t=await llm(sys,user);
+  const j=JSON.parse(t.slice(t.indexOf('['),t.lastIndexOf(']')+1));
+  return j.slice(0,FLOORS);
+}
+
+let COMPANIES=[],BG_IMG=null;
+
+async function makeBackdrop(){
+  const p='futuristic tower skyline at dusk, neon blue accents, low poly, dark';
+  try{
+    const r=await fetch('https://image.pollinations.ai/prompt/'+encodeURIComponent(p)+'?model=flux&width=640&height=400&nologo=true&seed=9');
+    if(r.ok)BG_IMG=await r.blob();
+  }catch(e){}
+}
+
+function project(y){
+  // fake 3D: y 0..FLOORS -> screen
+  return H*0.9-(H*0.085)*y;
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  if(BG_IMG){const im=new Image();if(!im.src&&BG_IMG)im.src=URL.createObjectURL(BG_IMG);try{ctx.drawImage(im,0,0,W,H)}catch(e){}}
+  // tower: stacked floors in perspective
+  const cx=W*0.5, fw=Math.min(W*0.28,220), fh=H*0.085;
+  for(let i=0;i<FLOORS;i++){
+    const y=project(i);
+    const depth=Math.sin(rot+i*0.55);
+    const w2=fw*(0.92+0.08*depth);
+    // face shading
+    const lit=0.35+0.3*(depth+1)/2;
+    ctx.fillStyle=`rgba(${Math.round(60*lit)},${Math.round(120*lit)},${Math.round(160*lit)},${0.92})`;
+    ctx.fillRect(cx-w2/2,y-fh+8,w2,fh-4);
+    // windows
+    ctx.fillStyle=`rgba(255,240,180,${0.25+0.35*Math.abs(depth)})`;
+    for(let w=0;w<5;w++){
+      ctx.fillRect(cx-w2/2+12+w*(w2-24)/5,y-fh+16,(w2-24)/5-6,10);
+    }
+    // selected highlight
+    if(i===selFloor){
+      ctx.strokeStyle='#7df0ff';ctx.lineWidth=2;
+      ctx.strokeRect(cx-w2/2,y-fh+8,w2,fh-4);
+    }
+    // label
+    if(COMPANIES[i]){
+      ctx.fillStyle='#e8e8ee';ctx.font='12px system-ui';ctx.textAlign='center';
+      ctx.fillText(COMPANIES[i].name.slice(0,24),cx,y-10);
+    }
+  }
+  // ground
+  ctx.fillStyle='rgba(20,20,30,.9)';
+  ctx.fillRect(0,project(0),W,H-project(0));
+  requestAnimationFrame(draw);
+}
+
+function openFloor(i){
+  selFloor=i;
+  const c=COMPANIES[i];
+  if(!c)return;
+  $('#co-name').textContent='Floor '+(i+1)+' — '+c.name;
+  $('#co-desc').textContent=c.desc;
+  $('#agent-work').innerHTML='<div class="agent-line">agent idle — press "Ask the agent for today\'s work"</div>';
+  $('#card').style.display='block';
+}
+$('#closecard').onclick=()=>{$('#card').style.display='none';selFloor=-1};
+
+$('#genwork').onclick=async()=>{
+  const c=COMPANIES[selFloor];
+  if(!c)return;
+  const box=$('#agent-work');
+  box.innerHTML='<div class="agent-line">agent working… (Pollinations)</div>';
+  try{
+    const out=await llm('You are an autonomous AI employee at a company. Produce today\'s finished work item: a short report. Max 60 words. Plain text.',
+      'Company: '+c.name+'. Business: '+c.desc+'. Agent job: '+c.agent_job+'. Output ONLY the report.','openai-fast',180);
+    box.innerHTML='<div class="agent-line">✓ agent finished job:</div><div class="job">'+out.replace(/</g,'&lt;').replace(/\n/g,'<br>')+'</div>';
+  }catch(e){
+    box.innerHTML='<div class="agent-line" style="color:#f88">agent error: '+e.message+'</div>';
+  }
+};
+
+$('#rent').onclick=async()=>{
+  try{
+    const out=await llm('You are a leasing bot of AI Towers. Write a 2-sentence application confirmation for the NEXT free office above the top floor, referencing the tenant idea. Max 40 words.',
+      'Current top floor company: '+(COMPANIES[COMPANIES.length-1]?.name||''),'openai-fast',120);
+    $('#agent-work').innerHTML+='<div class="agent-line" style="color:#f5d97d">🪧 lease: '+out.replace(/</g,'&lt;')+'</div>';
+  }catch(e){}
+};
+
+// directory
+function renderDir(){
+  $('#dirlist').innerHTML=COMPANIES.map((c,i)=>
+    `<div class="co"><span><a class="dirlink" href="#" data-f="${i}"><b>F${i+1}</b> ${c.name.replace(/</g,'&lt;')}</a></span><span style="color:#8b8b95">${c.desc.slice(0,30)}…</span></div>`).join('');
+  document.querySelectorAll('.dirlink').forEach(a=>a.onclick=e=>{e.preventDefault();openFloor(+a.dataset.f)});
+}
+
+// input
+cv.onpointerdown=e=>{dragging=true;lastX=e.clientX};
+cv.onpointerup=()=>dragging=false;
+cv.onpointermove=e=>{
+  if(dragging){
+    rot+=(e.clientX-lastX)*0.01;lastX=e.clientX;
+  }
+};
+cv.onclick=e=>{
+  // pick floor by y
+  const y=H*0.9-e.clientY+H*0.085/2;
+  const idx=Math.round(y/(H*0.085));
+  if(idx>=0&&idx<FLOORS&&Math.abs(e.clientX-W/2)<W*0.3)openFloor(idx);
+};
+
+(async()=>{
+  draw();
+  await makeBackdrop();
+  try{
+    COMPANIES=await buildTower();
+    renderDir();
+    $('#connect-hint').textContent='Tower generated: '+COMPANIES.length+' AI-run companies. Click any floor.';
+  }catch(e){
+    $('#connect-hint').textContent='Generation failed ('+e.message+') — retry by reloading.';
+  }
+})();
+</script>
+</body>
+</html>
